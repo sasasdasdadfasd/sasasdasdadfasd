@@ -1,0 +1,106 @@
+const http = require('http');
+const { WebSocketServer, WebSocket } = require('ws');
+
+const server = http.createServer((req, res) => res.end('listen-server'));
+const wss = new WebSocketServer({ server });
+
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'changeme';
+const devices = new Map(); // id -> { ws, info, listeners:Set<ws> }
+
+function wrap(type, payload) {
+  const b = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  return Buffer.concat([Buffer.from([type]), b]);
+}
+function ctrl(obj) { return wrap(0x00, Buffer.from(JSON.stringify(obj))); }
+
+function serializeDevices() {
+  return [...devices.entries()].map(([id, r]) => ({
+    id, online: !!(r.ws && r.ws.readyState === WebSocket.OPEN),
+    listeners: r.listeners.size, info: r.info
+  }));
+}
+function broadcastDevices() {
+  const payload = ctrl({ type: 'devices', list: serializeDevices() });
+  wss.clients.forEach(c => { if (c.role === 'admin' && c.readyState === WebSocket.OPEN) c.send(payload); });
+}
+
+wss.on('connection', (ws, req) => {
+  const url = new URL(req.url, 'http://x');
+  const role = url.searchParams.get('role');
+  const id = url.searchParams.get('id');
+  const token = url.searchParams.get('token');
+
+  if (role === 'admin') {
+    if (token !== ADMIN_TOKEN) { ws.close(); return; }
+    ws.role = 'admin';
+    ws.send(ctrl({ type: 'devices', list: serializeDevices() }));
+
+    ws.on('message', (data) => {
+      if (!data.length || data[0] !== 0x00) return;
+      let msg;
+      try { msg = JSON.parse(data.slice(1).toString()); } catch { return; }
+      const rec = devices.get(msg.id);
+      if (!rec) return;
+      if (msg.type === 'listen') {
+        rec.listeners.add(ws);
+        ws.listeningTo = msg.id;
+        if (rec.ws && rec.ws.readyState === WebSocket.OPEN) rec.ws.send(ctrl({ cmd: 'start_audio' }));
+      } else if (msg.type === 'stop') {
+        rec.listeners.delete(ws);
+        if (rec.listeners.size === 0 && rec.ws && rec.ws.readyState === WebSocket.OPEN) rec.ws.send(ctrl({ cmd: 'stop_audio' }));
+        ws.listeningTo = null;
+      }
+    });
+
+    ws.on('close', () => {
+      if (ws.listeningTo) {
+        const rec = devices.get(ws.listeningTo);
+        if (rec) {
+          rec.listeners.delete(ws);
+          if (rec.listeners.size === 0 && rec.ws && rec.ws.readyState === WebSocket.OPEN) rec.ws.send(ctrl({ cmd: 'stop_audio' }));
+        }
+      }
+    });
+    return;
+  }
+
+  if (role === 'device' && id) {
+    ws.role = 'device';
+    ws.deviceId = id;
+    const rec = devices.get(id) || { listeners: new Set() };
+    rec.ws = ws;
+    rec.info = {
+      model: url.searchParams.get('model') || 'unknown',
+      android: url.searchParams.get('android') || '?',
+      connectedAt: Date.now()
+    };
+    devices.set(id, rec);
+    broadcastDevices();
+
+    ws.on('message', (data) => {
+      if (!data.length) return;
+      const type = data[0];
+      if (type === 0x01) {
+        for (const l of rec.listeners) if (l.readyState === WebSocket.OPEN) l.send(data);
+      } else if (type === 0x00) {
+        try {
+          const msg = JSON.parse(data.slice(1).toString());
+          if (msg.type === 'info' && msg.data) { Object.assign(rec.info, msg.data); broadcastDevices(); }
+        } catch {}
+      }
+    });
+
+    ws.on('close', () => {
+      rec.ws = null;
+      broadcastDevices();
+      for (const l of rec.listeners) l.close();
+      rec.listeners.clear();
+    });
+    return;
+  }
+
+  ws.close();
+});
+
+const PORT = process.env.PORT || 8080;
+server.listen(PORT, () => console.log('listen-server on :' + PORT));
